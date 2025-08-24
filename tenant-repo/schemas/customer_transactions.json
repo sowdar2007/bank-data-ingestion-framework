@@ -1,0 +1,214 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Customer Transaction Schema",
+  "description": "Schema for retail banking customer transaction data",
+  "type": "object",
+  "required": [
+    "transaction_id",
+    "customer_id",
+    "account_id",
+    "transaction_date",
+    "amount",
+    "transaction_type"
+  ],
+  "properties": {
+    "transaction_id": {
+      "type": "string",
+      "description": "Unique identifier for the transaction",
+      "pattern": "^TXN[0-9]{10}$",
+      "example": "TXN1234567890"
+    },
+    "customer_id": {
+      "type": "string",
+      "description": "Unique customer identifier",
+      "pattern": "^CUST[0-9]{8}$",
+      "example": "CUST12345678"
+    },
+    "account_id": {
+      "type": "string",
+      "description": "Bank account identifier",
+      "pattern": "^ACC[0-9]{10}$",
+      "example": "ACC1234567890"
+    },
+    "transaction_date": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Date and time of the transaction",
+      "example": "2024-01-15T14:30:00Z"
+    },
+    "amount": {
+      "type": "number",
+      "minimum": 0.01,
+      "maximum": 1000000,
+      "description": "Transaction amount in USD",
+      "example": 125.50
+    },
+    "transaction_type": {
+      "type": "string",
+      "enum": [
+        "DEPOSIT",
+        "WITHDRAWAL",
+        "TRANSFER",
+        "PAYMENT",
+        "FEE",
+        "INTEREST"
+      ],
+      "description": "Type of transaction",
+      "example": "DEPOSIT"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 255,
+      "description": "Transaction description",
+      "example": "ATM Deposit - Main Street Branch"
+    },
+    "merchant_name": {
+      "type": ["string", "null"],
+      "maxLength": 100,
+      "description": "Merchant name for card transactions",
+      "example": "AMAZON.COM"
+    },
+    "merchant_category": {
+      "type": ["string", "null"],
+      "maxLength": 50,
+      "description": "Merchant category code",
+      "example": "E-COMMERCE"
+    },
+    "channel": {
+      "type": "string",
+      "enum": [
+        "ATM",
+        "ONLINE",
+        "MOBILE",
+        "BRANCH",
+        "CARD",
+        "WIRE",
+        "ACH"
+      ],
+      "description": "Transaction channel",
+      "example": "MOBILE"
+    },
+    "location": {
+      "type": "object",
+      "properties": {
+        "city": {
+          "type": "string",
+          "maxLength": 50,
+          "example": "New York"
+        },
+        "state": {
+          "type": "string",
+          "maxLength": 2,
+          "pattern": "^[A-Z]{2}$",
+          "example": "NY"
+        },
+        "country": {
+          "type": "string",
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$",
+          "example": "USA"
+        },
+        "zip_code": {
+          "type": "string",
+          "pattern": "^[0-9]{5}(-[0-9]{4})?$",
+          "example": "10001"
+        }
+      },
+      "description": "Transaction location information"
+    },
+    "balance_after": {
+      "type": ["number", "null"],
+      "description": "Account balance after transaction",
+      "example": 1575.50
+    },
+    "reference_number": {
+      "type": ["string", "null"],
+      "maxLength": 50,
+      "description": "External reference number",
+      "example": "REF123456789"
+    },
+    "is_international": {
+      "type": "boolean",
+      "description": "Whether this is an international transaction",
+      "example": false
+    },
+    "currency": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$",
+      "description": "Transaction currency code",
+      "example": "USD",
+      "default": "USD"
+    },
+    "fees": {
+      "type": "object",
+      "properties": {
+        "processing_fee": {
+          "type": "number",
+          "minimum": 0,
+          "example": 2.50
+        },
+        "international_fee": {
+          "type": "number",
+          "minimum": 0,
+          "example": 0.00
+        },
+        "atm_fee": {
+          "type": "number",
+          "minimum": 0,
+          "example": 3.00
+        }
+      },
+      "description": "Associated fees for the transaction"
+    },
+    "fraud_score": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Fraud detection score (0-100)",
+      "example": 15.5
+    },
+    "authorization_code": {
+      "type": ["string", "null"],
+      "maxLength": 20,
+      "description": "Transaction authorization code",
+      "example": "AUTH123456"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Record creation timestamp",
+      "example": "2024-01-15T14:35:00Z"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Record last update timestamp",
+      "example": "2024-01-15T14:35:00Z"
+    }
+  },
+  "additionalProperties": false,
+  "examples": [
+    {
+      "transaction_id": "TXN1234567890",
+      "customer_id": "CUST12345678",
+      "account_id": "ACC1234567890",
+      "transaction_date": "2024-01-15T14:30:00Z",
+      "amount": 125.50,
+      "transaction_type": "DEPOSIT",
+      "description": "Mobile App Deposit",
+      "channel": "MOBILE",
+      "location": {
+        "city": "New York",
+        "state": "NY",
+        "country": "USA",
+        "zip_code": "10001"
+      },
+      "balance_after": 1575.50,
+      "is_international": false,
+      "currency": "USD",
+      "fraud_score": 15.5,
+      "created_at": "2024-01-15T14:35:00Z",
+      "updated_at": "2024-01-15T14:35:00Z"
+    }
+  ]
+}

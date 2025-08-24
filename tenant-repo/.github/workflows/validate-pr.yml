@@ -1,0 +1,407 @@
+name: Validate PR
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+    types: [opened, synchronize, reopened]
+
+env:
+  PYTHON_VERSION: '3.9'
+
+jobs:
+  validate-yaml:
+    name: Validate YAML Files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install YAML validator
+        run: pip install pyyaml yamllint
+
+      - name: Find changed YAML files
+        id: changed-files
+        run: |
+          echo "🔍 Finding changed YAML files..."
+          git fetch origin ${{ github.event.pull_request.base.ref }}
+          CHANGED_YAML=$(git diff --name-only origin/${{ github.event.pull_request.base.ref }}...HEAD | grep -E '\.(yaml|yml)$' | grep -v '^\.github/' | tr '\n' ' ')
+          echo "changed_yaml=${CHANGED_YAML}" >> $GITHUB_OUTPUT
+          echo "Changed YAML files: ${CHANGED_YAML}"
+
+      - name: Validate YAML syntax
+        if: steps.changed-files.outputs.changed_yaml != ''
+        run: |
+          echo "🔍 Validating YAML syntax..."
+          for file in ${{ steps.changed-files.outputs.changed_yaml }}; do
+            if [ -f "$file" ]; then
+              echo "Validating: $file"
+              python -c "
+              import yaml
+              try:
+                  with open('$file', 'r') as f:
+                      yaml.safe_load(f)
+                  print('✅ $file: Valid YAML')
+              except yaml.YAMLError as e:
+                  print('❌ $file: Invalid YAML - $e')
+                  exit(1)
+              "
+            fi
+          done
+
+      - name: Run yamllint
+        if: steps.changed-files.outputs.changed_yaml != ''
+        run: |
+          echo "🔍 Running yamllint..."
+          cat > .yamllint.yml << EOF
+          extends: default
+          rules:
+            line-length:
+              max: 120
+            comments:
+              min-spaces-from-content: 1
+            indentation:
+              spaces: 2
+          EOF
+          
+          for file in ${{ steps.changed-files.outputs.changed_yaml }}; do
+            if [ -f "$file" ]; then
+              yamllint -c .yamllint.yml "$file"
+            fi
+          done
+
+  validate-business-logic:
+    name: Validate Business Logic
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: pip install pyyaml jsonschema
+
+      - name: Find changed pipeline files
+        id: changed-pipelines
+        run: |
+          git fetch origin ${{ github.event.pull_request.base.ref }}
+          CHANGED_PIPELINES=$(git diff --name-only origin/${{ github.event.pull_request.base.ref }}...HEAD | grep -E '\.(yaml|yml)$' | grep -v '^\.github/' | tr '\n' ' ')
+          echo "changed_pipelines=${CHANGED_PIPELINES}" >> $GITHUB_OUTPUT
+
+      - name: Validate pipeline configurations
+        if: steps.changed-pipelines.outputs.changed_pipelines != ''
+        run: |
+          echo "🔍 Validating pipeline configurations..."
+          cat > validate_pipeline.py << 'EOF'
+          import yaml
+          import sys
+          import re
+          from pathlib import Path
+
+          def validate_pipeline(file_path):
+              """Validate a single pipeline configuration file."""
+              print(f"🔍 Validating: {file_path}")
+              
+              with open(file_path, 'r') as f:
+                  config = yaml.safe_load(f)
+              
+              # Required fields validation
+              required_fields = [
+                  'line_of_business', 'service_domain', 'crew', 'squad',
+                  'configuration_item', 'source_file_format', 'schema_file_path', 'source_s3_path'
+              ]
+              
+              missing_fields = []
+              for field in required_fields:
+                  if field not in config or not config[field]:
+                      missing_fields.append(field)
+              
+              if missing_fields:
+                  print(f"❌ Missing required fields: {missing_fields}")
+                  return False
+              
+              # Validate naming conventions
+              if not re.match(r'^[a-z][a-z0-9_]*$', config['line_of_business']):
+                  print(f"❌ line_of_business must be lowercase with underscores: {config['line_of_business']}")
+                  return False
+              
+              if not re.match(r'^[a-z][a-z0-9_]*$', config['service_domain']):
+                  print(f"❌ service_domain must be lowercase with underscores: {config['service_domain']}")
+                  return False
+              
+              # Validate file format
+              valid_formats = ['csv', 'json', 'tsv', 'parquet']
+              if config['source_file_format'].lower() not in valid_formats:
+                  print(f"❌ Invalid source_file_format: {config['source_file_format']}. Must be one of: {valid_formats}")
+                  return False
+              
+              # Validate S3 paths
+              s3_fields = ['schema_file_path', 'source_s3_path']
+              for field in s3_fields:
+                  if not config[field].startswith('s3://'):
+                      print(f"❌ {field} must start with 's3://': {config[field]}")
+                      return False
+              
+              # Validate schema file reference
+              schema_file = config['schema_file_path'].split('/')[-1]
+              schema_path = Path('schemas') / schema_file
+              if not schema_path.exists():
+                  print(f"❌ Schema file not found: {schema_path}")
+                  return False
+              
+              # Business rules validation
+              if 'data_quality' in config:
+                  dq = config['data_quality']
+                  if 'max_null_percentage' in dq:
+                      if not (0 <= dq['max_null_percentage'] <= 100):
+                          print(f"❌ max_null_percentage must be between 0 and 100: {dq['max_null_percentage']}")
+                          return False
+              
+              print(f"✅ {file_path}: Valid pipeline configuration")
+              return True
+
+          # Validate all changed pipeline files
+          files_to_validate = "${{ steps.changed-pipelines.outputs.changed_pipelines }}".split()
+          all_valid = True
+
+          for file_path in files_to_validate:
+              if file_path and Path(file_path).exists():
+                  if not validate_pipeline(file_path):
+                      all_valid = False
+
+          if not all_valid:
+              print("❌ Pipeline validation failed")
+              sys.exit(1)
+          else:
+              print("✅ All pipeline configurations are valid")
+          EOF
+          
+          python validate_pipeline.py
+
+  validate-schemas:
+    name: Validate Schema Files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: pip install jsonschema
+
+      - name: Find changed schema files
+        id: changed-schemas
+        run: |
+          git fetch origin ${{ github.event.pull_request.base.ref }}
+          CHANGED_SCHEMAS=$(git diff --name-only origin/${{ github.event.pull_request.base.ref }}...HEAD | grep '^schemas/' | tr '\n' ' ')
+          echo "changed_schemas=${CHANGED_SCHEMAS}" >> $GITHUB_OUTPUT
+
+      - name: Validate JSON schemas
+        if: steps.changed-schemas.outputs.changed_schemas != ''
+        run: |
+          echo "🔍 Validating JSON schema files..."
+          for schema_file in ${{ steps.changed-schemas.outputs.changed_schemas }}; do
+            if [ -f "$schema_file" ]; then
+              echo "Validating: $schema_file"
+              python -c "
+              import json
+              import jsonschema
+              
+              try:
+                  with open('$schema_file', 'r') as f:
+                      schema = json.load(f)
+                  
+                  # Validate that it's a valid JSON Schema
+                  jsonschema.Draft7Validator.check_schema(schema)
+                  print('✅ $schema_file: Valid JSON Schema')
+                  
+              except json.JSONDecodeError as e:
+                  print('❌ $schema_file: Invalid JSON - $e')
+                  exit(1)
+              except jsonschema.SchemaError as e:
+                  print('❌ $schema_file: Invalid JSON Schema - $e')
+                  exit(1)
+              "
+            fi
+          done
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep security scan
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: >-
+            p/security-audit
+            p/secrets
+            p/owasp-top-ten
+
+      - name: Check for hardcoded secrets
+        run: |
+          echo "🔍 Checking for hardcoded secrets..."
+          # Check for AWS keys, passwords, tokens, etc.
+          if grep -r -i -E "(password|passwd|pwd|secret|key|token|api[_-]?key)" --include="*.yaml" --include="*.yml" .; then
+            echo "❌ Potential hardcoded secrets found. Please review the above matches."
+            exit 1
+          else
+            echo "✅ No hardcoded secrets detected"
+          fi
+
+      - name: Validate S3 bucket naming
+        run: |
+          echo "🔍 Validating S3 bucket naming conventions..."
+          git fetch origin ${{ github.event.pull_request.base.ref }}
+          CHANGED_PIPELINES=$(git diff --name-only origin/${{ github.event.pull_request.base.ref }}...HEAD | grep -E '\.(yaml|yml)$' | grep -v '^\.github/')
+          
+          for file in $CHANGED_PIPELINES; do
+            if [ -f "$file" ]; then
+              python -c "
+              import yaml
+              
+              with open('$file', 'r') as f:
+                  config = yaml.safe_load(f)
+              
+              if 'source_s3_path' in config:
+                  s3_path = config['source_s3_path']
+                  bucket = s3_path.replace('s3://', '').split('/')[0]
+                  
+                  # Check bucket naming convention
+                  if not bucket.startswith(('dev-', 'staging-', 'prod-')):
+                      print(f'⚠️  Bucket {bucket} should start with environment prefix (dev-, staging-, prod-)')
+                  else:
+                      print(f'✅ Bucket naming convention valid: {bucket}')
+              "
+            fi
+          done
+
+  cost-estimation:
+    name: Cost Estimation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Estimate pipeline costs
+        run: |
+          echo "💰 Estimating pipeline costs..."
+          git fetch origin ${{ github.event.pull_request.base.ref }}
+          CHANGED_PIPELINES=$(git diff --name-only origin/${{ github.event.pull_request.base.ref }}...HEAD | grep -E '\.(yaml|yml)$' | grep -v '^\.github/')
+          
+          cat > cost_estimator.py << 'EOF'
+          import yaml
+          from pathlib import Path
+          
+          def estimate_costs(file_path):
+              with open(file_path, 'r') as f:
+                  config = yaml.safe_load(f)
+              
+              print(f"\n💰 Cost estimation for: {file_path}")
+              print("=" * 50)
+              
+              # Basic AWS service costs (rough estimates)
+              monthly_costs = {
+                  'lambda': 5,  # Basic Lambda usage
+                  's3': 10,     # S3 storage and transfers
+                  'step_functions': 15,  # Step Functions executions
+                  'glue': 20,   # Glue catalog and crawlers
+                  'cloudwatch': 5  # CloudWatch logs and metrics
+              }
+              
+              total_cost = sum(monthly_costs.values())
+              
+              print(f"Lambda Functions: ${monthly_costs['lambda']}/month")
+              print(f"S3 Storage: ${monthly_costs['s3']}/month") 
+              print(f"Step Functions: ${monthly_costs['step_functions']}/month")
+              print(f"Glue Catalog: ${monthly_costs['glue']}/month")
+              print(f"CloudWatch: ${monthly_costs['cloudwatch']}/month")
+              print("-" * 30)
+              print(f"Total Estimated: ${total_cost}/month")
+              
+              # Budget alert check
+              if 'cost_allocation' in config and 'budget_alert_threshold' in config['cost_allocation']:
+                  threshold = config['cost_allocation']['budget_alert_threshold']
+                  if total_cost > threshold:
+                      print(f"⚠️  Estimated cost (${total_cost}) exceeds budget threshold (${threshold})")
+                  else:
+                      print(f"✅ Estimated cost within budget threshold (${threshold})")
+          
+          for pipeline in "$CHANGED_PIPELINES".split():
+              if pipeline and Path(pipeline).exists():
+                  estimate_costs(pipeline)
+          EOF
+          
+          python cost_estimator.py
+
+  pr-summary:
+    name: PR Summary
+    runs-on: ubuntu-latest
+    needs: [validate-yaml, validate-business-logic, validate-schemas, security-scan, cost-estimation]
+    if: always()
+    steps:
+      - name: Add PR comment with validation results
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const validationResults = {
+              yaml: '${{ needs.validate-yaml.result }}',
+              business: '${{ needs.validate-business-logic.result }}',
+              schemas: '${{ needs.validate-schemas.result }}',
+              security: '${{ needs.security-scan.result }}',
+              cost: '${{ needs.cost-estimation.result }}'
+            };
+            
+            let summary = '## 🔍 PR Validation Summary\n\n';
+            
+            const statusIcon = (result) => {
+              return result === 'success' ? '✅' : 
+                     result === 'failure' ? '❌' : 
+                     result === 'skipped' ? '⏭️' : '⚠️';
+            };
+            
+            summary += `| Check | Status |\n`;
+            summary += `|-------|--------|\n`;
+            summary += `| YAML Syntax | ${statusIcon(validationResults.yaml)} |\n`;
+            summary += `| Business Logic | ${statusIcon(validationResults.business)} |\n`;
+            summary += `| Schema Validation | ${statusIcon(validationResults.schemas)} |\n`;
+            summary += `| Security Scan | ${statusIcon(validationResults.security)} |\n`;
+            summary += `| Cost Estimation | ${statusIcon(validationResults.cost)} |\n`;
+            
+            const overallSuccess = Object.values(validationResults).every(
+              result => result === 'success' || result === 'skipped'
+            );
+            
+            if (overallSuccess) {
+              summary += '\n✅ **All validations passed! Ready for deployment.**';
+            } else {
+              summary += '\n❌ **Some validations failed. Please review and fix issues.**';
+            }
+            
+            summary += '\n\n### Next Steps:\n';
+            summary += '- Fix any validation failures\n';
+            summary += '- Once approved, the pipeline will be automatically deployed to dev environment\n';
+            summary += '- Monitor deployment progress in Actions tab\n';
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: summary
+            });

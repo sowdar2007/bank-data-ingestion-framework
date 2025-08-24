@@ -1,0 +1,115 @@
+# Sample Data Ingestion Pipeline Configuration
+# This file demonstrates all available configuration options
+
+# MANDATORY FIELDS - Required for all pipelines
+line_of_business: "retail_bank"
+service_domain: "consumer_finance"
+crew: "data_engineering"
+squad: "ingestion_team"
+configuration_item: "customer_transactions"
+
+# DATA SPECIFICATION - Required for all pipelines
+source_file_format: "csv"  # Supported: csv, json, tsv
+schema_file_path: "s3://dev-myname-data-ingestion-config/schemas/customer_transactions.json"
+source_s3_path: "s3://dev-myname-data-ingestion-raw/retail/transactions/"
+
+# OPTIONAL FIELDS - Customize pipeline behavior
+description: "Daily customer transaction data ingestion from core banking system"
+data_retention_days: 2555  # 7 years for financial data
+notification_email: "data-team@bank.com"
+
+# PROCESSING OPTIONS
+processing_options:
+  # Control total validation
+  require_control_totals: true
+  control_total_tolerance: 0.01  # Allow 1 cent tolerance for floating point
+  
+  # Schema validation
+  schema_validation_mode: "strict"  # strict, lenient, or disabled
+  allow_additional_fields: false
+  
+  # Data transformation
+  optimize_data_types: true
+  add_audit_columns: true
+  standardize_column_names: true
+  
+  # Partitioning strategy
+  partition_by_date: true
+  additional_partitions:
+    - "customer_segment"
+    - "transaction_type"
+
+# DATA QUALITY RULES
+data_quality:
+  # Record-level checks
+  max_null_percentage: 10  # Fail if any column has >10% nulls
+  require_unique_key: "transaction_id"
+  
+  # Business rules
+  business_rules:
+    - name: "positive_amounts"
+      description: "Transaction amounts must be positive"
+      condition: "amount > 0"
+    - name: "valid_dates"
+      description: "Transaction dates must be within last 30 days"
+      condition: "transaction_date >= CURRENT_DATE - INTERVAL '30' DAY"
+
+# MONITORING AND ALERTING
+monitoring:
+  # SLA definitions
+  processing_sla_minutes: 30
+  availability_sla_percentage: 99.9
+  
+  # Alert thresholds
+  alerts:
+    - type: "processing_failure"
+      threshold: 1
+      notification_method: "email"
+    - type: "processing_delay"
+      threshold_minutes: 15
+      notification_method: "slack"
+    - type: "data_quality_failure"
+      threshold_percentage: 5
+      notification_method: "email"
+
+# COST MANAGEMENT
+cost_allocation:
+  charge_back_code: "RB-CF-001"
+  budget_alert_threshold: 1000  # USD per month
+  cost_center: "retail_banking_operations"
+
+# SECURITY AND COMPLIANCE
+security:
+  # Data classification
+  data_classification: "confidential"
+  contains_pii: true
+  contains_financial_data: true
+  
+  # Encryption requirements
+  encryption_at_rest: true
+  encryption_in_transit: true
+  
+  # Access control
+  authorized_roles:
+    - "data_engineers"
+    - "data_analysts_retail"
+    - "compliance_team"
+
+# BUSINESS METADATA
+business_metadata:
+  data_owner: "retail_banking_cfo"
+  business_glossary_terms:
+    - "customer_transaction"
+    - "retail_banking"
+    - "financial_data"
+  regulatory_requirements:
+    - "PCI_DSS"
+    - "SOX"
+    - "GDPR"
+  data_lineage:
+    upstream_systems:
+      - "core_banking_system"
+      - "payment_processor"
+    downstream_systems:
+      - "data_warehouse"
+      - "analytics_platform"

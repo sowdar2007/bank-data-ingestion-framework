@@ -1,0 +1,71 @@
+# GitHub Environment Configuration for Staging
+# This file documents the required environment settings for the staging environment
+
+environment:
+  name: staging
+  description: "Staging environment for pre-production testing"
+  
+  # Protection rules
+  protection_rules:
+    required_reviewers: 1
+    required_reviewer_teams: ["data-engineering-leads"]
+    wait_timer: 5  # minutes
+    prevent_self_review: true
+  
+  # Deployment branches - only main branch can deploy to staging
+  deployment_branches:
+    - main
+
+# Required secrets for this environment
+required_secrets:
+  - name: STAGING_AWS_ACCESS_KEY_ID
+    description: "AWS Access Key ID for staging environment"
+    required: true
+  
+  - name: STAGING_AWS_SECRET_ACCESS_KEY
+    description: "AWS Secret Access Key for staging environment"
+    required: true
+
+# Environment variables
+environment_variables:
+  - name: AWS_REGION
+    value: "us-east-1"
+    description: "AWS region for deployment"
+  
+  - name: ENVIRONMENT_PREFIX
+    value: "staging"
+    description: "Environment prefix for resource naming"
+
+# Resource limits and policies
+resource_policies:
+  max_lambda_memory: 2048  # MB
+  max_lambda_timeout: 900  # seconds
+  max_step_function_timeout: 7200  # seconds
+  auto_cleanup_enabled: false
+  backup_enabled: true
+  monitoring_level: "detailed"
+
+# Allowed actions
+allowed_actions:
+  - deploy_pipeline
+  - validate_configuration
+  - run_tests
+  - run_integration_tests
+  - create_backup
+
+# Quality gates
+quality_gates:
+  - name: "All tests must pass"
+    required: true
+  - name: "Security scan must pass"
+    required: true
+  - name: "Performance baseline must be met"
+    required: true
+
+# Notification settings
+notifications:
+  slack_webhook_secret: SLACK_WEBHOOK_STAGING
+  email_notifications: true
+  failure_notifications: true
+  success_notifications: true
+  escalation_enabled: true

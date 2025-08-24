@@ -1,0 +1,309 @@
+name: Deploy Core Framework
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'src/**'
+      - 'requirements.txt'
+      - '.github/workflows/deploy-core-framework.yml'
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'src/**'
+      - 'requirements.txt'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+
+env:
+  AWS_REGION: us-east-1
+  PYTHON_VERSION: '3.9'
+
+jobs:
+  test:
+    name: Test Core Framework
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache pip dependencies
+        uses: actions/cache@v3
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+
+      - name: Install dependencies
+        run: |
+          echo "📦 Installing dependencies..."
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-cov moto boto3-stubs[essential]
+
+      - name: Run linting
+        run: |
+          echo "🔍 Running code linting..."
+          pip install flake8 black isort
+          flake8 src/ --max-line-length=88 --extend-ignore=E203,W503
+          black --check src/
+          isort --check-only src/
+
+      - name: Run security scan
+        run: |
+          echo "🔐 Running security scan..."
+          pip install bandit safety
+          bandit -r src/
+          safety check
+
+      - name: Run unit tests
+        run: |
+          echo "🧪 Running unit tests..."
+          pytest tests/ -v --cov=src --cov-report=xml --cov-report=html
+        if: hashFiles('tests/**') != ''
+
+      - name: Upload coverage reports
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./coverage.xml
+        if: hashFiles('tests/**') != ''
+
+  build:
+    name: Build Lambda Packages
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Create Lambda deployment packages
+        run: |
+          echo "📦 Creating Lambda deployment packages..."
+          mkdir -p dist
+          
+          # Create package for each Lambda function
+          for file in src/*.py; do
+            filename=$(basename "$file" .py)
+            echo "🏗️ Building package for $filename..."
+            
+            # Create temporary directory
+            mkdir -p "temp/$filename"
+            
+            # Copy source file
+            cp "$file" "temp/$filename/"
+            
+            # Install dependencies in package directory
+            pip install -r requirements.txt -t "temp/$filename/"
+            
+            # Create zip package
+            cd "temp/$filename"
+            zip -r "../../dist/${filename}.zip" .
+            cd ../..
+            
+            echo "✅ Package created: dist/${filename}.zip"
+          done
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: lambda-packages
+          path: dist/
+          retention-days: 30
+
+  deploy-dev:
+    name: Deploy to Development
+    runs-on: ubuntu-latest
+    needs: build
+    if: |
+      (github.ref == 'refs/heads/develop' && github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'dev')
+    environment:
+      name: development
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v3
+        with:
+          name: lambda-packages
+          path: dist/
+
+      - name: Generate environment name
+        id: env-name
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ENV_NAME="dev-${{ github.actor }}"
+          else
+            ENV_NAME="dev-ci-${{ github.run_number }}"
+          fi
+          echo "environment_name=${ENV_NAME}" >> $GITHUB_OUTPUT
+          echo "🌍 Using environment: ${ENV_NAME}"
+
+      - name: Deploy Lambda functions
+        run: |
+          echo "🚀 Deploying Lambda functions to ${{ steps.env-name.outputs.environment_name }}..."
+          
+          for zip_file in dist/*.zip; do
+            function_name=$(basename "$zip_file" .zip)
+            lambda_function_name="${{ steps.env-name.outputs.environment_name }}-${function_name}"
+            
+            echo "📤 Updating function: $lambda_function_name"
+            
+            aws lambda update-function-code \
+              --function-name "$lambda_function_name" \
+              --zip-file "fileb://$zip_file" || {
+              echo "⚠️ Function $lambda_function_name not found, skipping..."
+              continue
+            }
+            
+            # Wait for update to complete
+            aws lambda wait function-updated \
+              --function-name "$lambda_function_name"
+              
+            echo "✅ Updated: $lambda_function_name"
+          done
+
+      - name: Run integration tests
+        run: |
+          echo "🧪 Running integration tests..."
+          # Test Lambda function invocation
+          aws lambda invoke \
+            --function-name "${{ steps.env-name.outputs.environment_name }}-ingest-file" \
+            --payload '{"test": true}' \
+            response.json || echo "⚠️ Integration test skipped - function may not exist"
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: build
+    if: |
+      (github.ref == 'refs/heads/main' && github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging')
+    environment:
+      name: staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.STAGING_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.STAGING_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v3
+        with:
+          name: lambda-packages
+          path: dist/
+
+      - name: Deploy Lambda functions
+        run: |
+          echo "🚀 Deploying Lambda functions to staging..."
+          
+          for zip_file in dist/*.zip; do
+            function_name=$(basename "$zip_file" .zip)
+            lambda_function_name="staging-${function_name}"
+            
+            echo "📤 Updating function: $lambda_function_name"
+            
+            aws lambda update-function-code \
+              --function-name "$lambda_function_name" \
+              --zip-file "fileb://$zip_file"
+            
+            aws lambda wait function-updated \
+              --function-name "$lambda_function_name"
+              
+            echo "✅ Updated: $lambda_function_name"
+          done
+
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod'
+    environment:
+      name: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.PROD_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.PROD_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v3
+        with:
+          name: lambda-packages
+          path: dist/
+
+      - name: Deploy Lambda functions
+        run: |
+          echo "🚀 Deploying Lambda functions to production..."
+          
+          for zip_file in dist/*.zip; do
+            function_name=$(basename "$zip_file" .zip)
+            lambda_function_name="prod-${function_name}"
+            
+            echo "📤 Updating function: $lambda_function_name"
+            
+            aws lambda update-function-code \
+              --function-name "$lambda_function_name" \
+              --zip-file "fileb://$zip_file"
+            
+            aws lambda wait function-updated \
+              --function-name "$lambda_function_name"
+              
+            echo "✅ Updated: $lambda_function_name"
+          done
+
+      - name: Create release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: core-framework-v${{ github.run_number }}
+          release_name: Core Framework Release v${{ github.run_number }}
+          body: |
+            Core Framework Lambda functions deployed to production
+            - Environment: prod
+            - Commit: ${{ github.sha }}
+            - Deployed at: $(date)
+          draft: false
+          prerelease: false

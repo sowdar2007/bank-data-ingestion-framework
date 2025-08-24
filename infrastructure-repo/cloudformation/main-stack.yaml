@@ -1,0 +1,482 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Bank Data Ingestion Framework - Main Infrastructure Stack'
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Description: 'Environment name for resource naming (e.g., dev-myname)'
+    AllowedPattern: '^[a-z0-9-]+$'
+    ConstraintDescription: 'Must contain only lowercase letters, numbers, and hyphens'
+  
+  NotificationEmail:
+    Type: String
+    Description: 'Email address for failure notifications'
+    Default: 'admin@bank.com'
+
+Resources:
+  # S3 Buckets for Data Lifecycle
+  RawDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${EnvironmentName}-data-ingestion-raw'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt FileIngestionTrigger.Arn
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+
+  ValidatedDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${EnvironmentName}-data-ingestion-validated'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ProcessedDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${EnvironmentName}-data-ingestion-processed'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ConfigurationBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${EnvironmentName}-data-ingestion-config'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # IAM Roles and Policies
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-lambda-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DataIngestionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub '${RawDataBucket}/*'
+                  - !Sub '${ValidatedDataBucket}/*'
+                  - !Sub '${ProcessedDataBucket}/*'
+                  - !Sub '${ConfigurationBucket}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  - !Ref RawDataBucket
+                  - !Ref ValidatedDataBucket
+                  - !Ref ProcessedDataBucket
+                  - !Ref ConfigurationBucket
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource: !Ref DataIngestionStateMachine
+              - Effect: Allow
+                Action:
+                  - glue:CreateTable
+                  - glue:UpdateTable
+                  - glue:GetTable
+                  - glue:GetDatabase
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  StepFunctionsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-stepfunctions-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt FileValidationFunction.Arn
+                  - !GetAtt SchemaValidationFunction.Arn
+                  - !GetAtt DataTransformationFunction.Arn
+                  - !GetAtt DataCatalogingFunction.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  # Lambda Functions
+  FileIngestionTrigger:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-file-ingestion-trigger'
+      Runtime: python3.9
+      Handler: ingest_file.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref DataIngestionStateMachine
+          CONFIG_BUCKET: !Ref ConfigurationBucket
+          ENVIRONMENT_NAME: !Ref EnvironmentName
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          import logging
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          def lambda_handler(event, context):
+              # Placeholder - will be replaced with actual code
+              logger.info(f"File ingestion triggered: {json.dumps(event)}")
+              return {'statusCode': 200, 'body': 'File ingestion initiated'}
+
+  FileValidationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-file-validation'
+      Runtime: python3.9
+      Handler: file_validation.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 900
+      Environment:
+        Variables:
+          VALIDATED_BUCKET: !Ref ValidatedDataBucket
+          ENVIRONMENT_NAME: !Ref EnvironmentName
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          def lambda_handler(event, context):
+              # Placeholder - will be replaced with actual code
+              logger.info(f"File validation started: {json.dumps(event)}")
+              return {'statusCode': 200, 'validation': 'passed'}
+
+  SchemaValidationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-schema-validation'
+      Runtime: python3.9
+      Handler: schema_validation.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 900
+      Environment:
+        Variables:
+          ENVIRONMENT_NAME: !Ref EnvironmentName
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          def lambda_handler(event, context):
+              # Placeholder - will be replaced with actual code
+              logger.info(f"Schema validation started: {json.dumps(event)}")
+              return {'statusCode': 200, 'schema_validation': 'passed'}
+
+  DataTransformationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-data-transformation'
+      Runtime: python3.9
+      Handler: data_transformation.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 900
+      Environment:
+        Variables:
+          PROCESSED_BUCKET: !Ref ProcessedDataBucket
+          ENVIRONMENT_NAME: !Ref EnvironmentName
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          def lambda_handler(event, context):
+              # Placeholder - will be replaced with actual code
+              logger.info(f"Data transformation started: {json.dumps(event)}")
+              return {'statusCode': 200, 'transformation': 'completed'}
+
+  DataCatalogingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-data-cataloging'
+      Runtime: python3.9
+      Handler: data_cataloging.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 600
+      Environment:
+        Variables:
+          GLUE_DATABASE: !Ref GlueDatabase
+          ENVIRONMENT_NAME: !Ref EnvironmentName
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          def lambda_handler(event, context):
+              # Placeholder - will be replaced with actual code
+              logger.info(f"Data cataloging started: {json.dumps(event)}")
+              return {'statusCode': 200, 'cataloging': 'completed'}
+
+  # S3 Bucket Permission for Lambda
+  S3InvokeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref FileIngestionTrigger
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt RawDataBucket.Arn
+
+  # Step Functions State Machine
+  DataIngestionStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${EnvironmentName}-data-ingestion-workflow'
+      RoleArn: !GetAtt StepFunctionsExecutionRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Bank Data Ingestion Workflow",
+          "StartAt": "FileValidation",
+          "States": {
+            "FileValidation": {
+              "Type": "Task",
+              "Resource": "${FileValidationFunction.Arn}",
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 30,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "ValidationFailure",
+                  "ResultPath": "$.error"
+                }
+              ],
+              "Next": "SchemaValidation"
+            },
+            "SchemaValidation": {
+              "Type": "Task",
+              "Resource": "${SchemaValidationFunction.Arn}",
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 30,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "ValidationFailure",
+                  "ResultPath": "$.error"
+                }
+              ],
+              "Next": "DataTransformation"
+            },
+            "DataTransformation": {
+              "Type": "Task",
+              "Resource": "${DataTransformationFunction.Arn}",
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 30,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "TransformationFailure",
+                  "ResultPath": "$.error"
+                }
+              ],
+              "Next": "DataCataloging"
+            },
+            "DataCataloging": {
+              "Type": "Task",
+              "Resource": "${DataCatalogingFunction.Arn}",
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 30,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "CatalogingFailure",
+                  "ResultPath": "$.error"
+                }
+              ],
+              "Next": "Success"
+            },
+            "Success": {
+              "Type": "Succeed"
+            },
+            "ValidationFailure": {
+              "Type": "Fail",
+              "Cause": "File or schema validation failed"
+            },
+            "TransformationFailure": {
+              "Type": "Fail",
+              "Cause": "Data transformation failed"
+            },
+            "CatalogingFailure": {
+              "Type": "Fail",
+              "Cause": "Data cataloging failed"
+            }
+          }
+        }
+
+  # Glue Database
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub '${EnvironmentName}_data_ingestion_db'
+        Description: 'Database for bank data ingestion framework'
+
+  # CloudWatch Log Groups
+  IngestionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${EnvironmentName}-data-ingestion'
+      RetentionInDays: 30
+
+  # SNS Topic for Notifications
+  FailureNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${EnvironmentName}-data-ingestion-failures'
+      Subscription:
+        - Endpoint: !Ref NotificationEmail
+          Protocol: email
+
+Outputs:
+  RawDataBucketName:
+    Description: 'S3 bucket for raw data files'
+    Value: !Ref RawDataBucket
+    Export:
+      Name: !Sub '${EnvironmentName}-raw-data-bucket'
+
+  ValidatedDataBucketName:
+    Description: 'S3 bucket for validated data files'
+    Value: !Ref ValidatedDataBucket
+    Export:
+      Name: !Sub '${EnvironmentName}-validated-data-bucket'
+
+  ProcessedDataBucketName:
+    Description: 'S3 bucket for processed data files'
+    Value: !Ref ProcessedDataBucket
+    Export:
+      Name: !Sub '${EnvironmentName}-processed-data-bucket'
+
+  ConfigurationBucketName:
+    Description: 'S3 bucket for configuration files'
+    Value: !Ref ConfigurationBucket
+    Export:
+      Name: !Sub '${EnvironmentName}-config-bucket'
+
+  StateMachineArn:
+    Description: 'Step Functions State Machine ARN'
+    Value: !Ref DataIngestionStateMachine
+    Export:
+      Name: !Sub '${EnvironmentName}-state-machine-arn'
+
+  GlueDatabaseName:
+    Description: 'Glue Database Name'
+    Value: !Ref GlueDatabase
+    Export:
+      Name: !Sub '${EnvironmentName}-glue-database'

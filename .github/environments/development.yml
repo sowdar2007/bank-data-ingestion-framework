@@ -1,0 +1,61 @@
+# GitHub Environment Configuration for Development
+# This file documents the required environment settings for the development environment
+
+environment:
+  name: development
+  description: "Development environment for testing data ingestion pipelines"
+  
+  # Protection rules
+  protection_rules:
+    required_reviewers: 0
+    wait_timer: 0  # minutes
+    prevent_self_review: false
+  
+  # Deployment branches
+  deployment_branches:
+    - develop
+    - feature/*
+    - bugfix/*
+
+# Required secrets for this environment
+required_secrets:
+  - name: AWS_ACCESS_KEY_ID
+    description: "AWS Access Key ID for development environment"
+    required: true
+  
+  - name: AWS_SECRET_ACCESS_KEY
+    description: "AWS Secret Access Key for development environment"
+    required: true
+
+# Environment variables
+environment_variables:
+  - name: AWS_REGION
+    value: "us-east-1"
+    description: "AWS region for deployment"
+  
+  - name: ENVIRONMENT_PREFIX
+    value: "dev"
+    description: "Environment prefix for resource naming"
+
+# Resource limits and policies
+resource_policies:
+  max_lambda_memory: 1024  # MB
+  max_lambda_timeout: 900  # seconds
+  max_step_function_timeout: 3600  # seconds
+  auto_cleanup_enabled: true
+  cleanup_after_days: 7
+
+# Allowed actions
+allowed_actions:
+  - deploy_pipeline
+  - validate_configuration
+  - run_tests
+  - create_pr_environment
+  - cleanup_pr_environment
+
+# Notification settings
+notifications:
+  slack_webhook_secret: SLACK_WEBHOOK_DEV
+  email_notifications: true
+  failure_notifications: true
+  success_notifications: false

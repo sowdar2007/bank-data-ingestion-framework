@@ -1,0 +1,443 @@
+name: Deploy Data Pipeline
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - '*.yaml'
+      - '*.yml'
+      - 'schemas/**'
+    types: [opened, synchronize, reopened]
+  
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - '*.yaml'
+      - '*.yml'
+      - 'schemas/**'
+
+  workflow_dispatch:
+    inputs:
+      pipeline_config:
+        description: 'Pipeline configuration file name'
+        required: true
+        default: 'sample_pipeline.yaml'
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      action:
+        description: 'Action to perform'
+        required: true
+        default: 'deploy'
+        type: choice
+        options:
+          - validate
+          - deploy
+          - destroy
+
+env:
+  AWS_REGION: us-east-1
+  PYTHON_VERSION: '3.9'
+
+jobs:
+  detect-changes:
+    name: Detect Pipeline Changes
+    runs-on: ubuntu-latest
+    outputs:
+      changed-pipelines: ${{ steps.changes.outputs.pipelines }}
+      changed-schemas: ${{ steps.changes.outputs.schemas }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed files
+        id: changes
+        run: |
+          echo "🔍 Detecting changed pipeline files..."
+          
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            # Manual dispatch - use specified pipeline
+            echo "pipelines=[\"${{ github.event.inputs.pipeline_config }}\"]" >> $GITHUB_OUTPUT
+            echo "schemas=[]" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            # Get changed files in PR
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+            
+            CHANGED_PIPELINES=$(git diff --name-only $BASE_SHA..$HEAD_SHA | grep -E '\.(yaml|yml)$' | grep -v '^\.github/' | jq -R -s -c 'split("\n")[:-1]')
+            CHANGED_SCHEMAS=$(git diff --name-only $BASE_SHA..$HEAD_SHA | grep '^schemas/' | jq -R -s -c 'split("\n")[:-1]')
+          else
+            # Push event - get changed files in commit
+            CHANGED_PIPELINES=$(git diff --name-only HEAD~1 HEAD | grep -E '\.(yaml|yml)$' | grep -v '^\.github/' | jq -R -s -c 'split("\n")[:-1]')
+            CHANGED_SCHEMAS=$(git diff --name-only HEAD~1 HEAD | grep '^schemas/' | jq -R -s -c 'split("\n")[:-1]')
+          fi
+          
+          echo "pipelines=${CHANGED_PIPELINES:-[]}" >> $GITHUB_OUTPUT
+          echo "schemas=${CHANGED_SCHEMAS:-[]}" >> $GITHUB_OUTPUT
+          
+          echo "📋 Changed pipelines: ${CHANGED_PIPELINES:-[]}"
+          echo "📋 Changed schemas: ${CHANGED_SCHEMAS:-[]}"
+
+  validate-pipeline:
+    name: Validate Pipeline Configuration
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: needs.detect-changes.outputs.changed-pipelines != '[]'
+    strategy:
+      matrix:
+        pipeline: ${{ fromJson(needs.detect-changes.outputs.changed-pipelines) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          echo "📦 Installing dependencies..."
+          pip install --upgrade pip
+          pip install pyyaml jsonschema boto3 pytest
+
+      - name: Validate pipeline configuration
+        run: |
+          echo "🔍 Validating pipeline configuration: ${{ matrix.pipeline }}"
+          python -c "
+          import yaml
+          import sys
+          
+          # Load and validate YAML syntax
+          with open('${{ matrix.pipeline }}', 'r') as f:
+              try:
+                  config = yaml.safe_load(f)
+                  print('✅ YAML syntax valid')
+              except yaml.YAMLError as e:
+                  print(f'❌ YAML syntax error: {e}')
+                  sys.exit(1)
+          
+          # Validate required fields
+          required_fields = [
+              'line_of_business', 'service_domain', 'crew', 'squad',
+              'configuration_item', 'source_file_format', 'schema_file_path', 'source_s3_path'
+          ]
+          
+          missing_fields = []
+          for field in required_fields:
+              if field not in config or not config[field]:
+                  missing_fields.append(field)
+          
+          if missing_fields:
+              print(f'❌ Missing required fields: {missing_fields}')
+              sys.exit(1)
+          
+          print('✅ All required fields present')
+          
+          # Validate S3 paths
+          s3_fields = ['schema_file_path', 'source_s3_path']
+          for field in s3_fields:
+              if not config[field].startswith('s3://'):
+                  print(f'❌ Invalid S3 path for {field}: {config[field]}')
+                  sys.exit(1)
+          
+          print('✅ S3 paths valid')
+          print('✅ Pipeline configuration validation passed')
+          "
+
+      - name: Validate schema file exists
+        run: |
+          echo "🔍 Validating schema file reference in ${{ matrix.pipeline }}..."
+          SCHEMA_PATH=$(python -c "
+          import yaml
+          with open('${{ matrix.pipeline }}', 'r') as f:
+              config = yaml.safe_load(f)
+              print(config['schema_file_path'].split('/')[-1])
+          ")
+          
+          if [ -f "schemas/$SCHEMA_PATH" ]; then
+            echo "✅ Schema file found: schemas/$SCHEMA_PATH"
+            # Validate JSON schema syntax
+            python -c "
+            import json
+            with open('schemas/$SCHEMA_PATH', 'r') as f:
+                try:
+                    json.load(f)
+                    print('✅ Schema JSON syntax valid')
+                except json.JSONDecodeError as e:
+                    print(f'❌ Schema JSON syntax error: {e}')
+                    exit(1)
+            "
+          else
+            echo "❌ Schema file not found: schemas/$SCHEMA_PATH"
+            exit 1
+          fi
+
+      - name: Test pipeline configuration
+        run: |
+          echo "🧪 Testing pipeline deployment configuration..."
+          python deploy_pipeline.py ${{ matrix.pipeline }} --validate-only --environment dev-test || {
+            echo "❌ Pipeline configuration test failed"
+            exit 1
+          }
+
+  deploy-dev:
+    name: Deploy to Development
+    runs-on: ubuntu-latest
+    needs: [detect-changes, validate-pipeline]
+    if: |
+      needs.detect-changes.outputs.changed-pipelines != '[]' &&
+      ((github.event_name == 'pull_request' && github.event.action != 'closed') ||
+       (github.ref == 'refs/heads/develop' && github.event_name == 'push') ||
+       (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'dev'))
+    environment:
+      name: development
+    strategy:
+      matrix:
+        pipeline: ${{ fromJson(needs.detect-changes.outputs.changed-pipelines) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install pyyaml boto3
+
+      - name: Generate environment name
+        id: env-name
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ENV_NAME="dev-${{ github.actor }}"
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            ENV_NAME="dev-pr-${{ github.event.pull_request.number }}"
+          else
+            ENV_NAME="dev-ci-${{ github.run_number }}"
+          fi
+          echo "environment_name=${ENV_NAME}" >> $GITHUB_OUTPUT
+          echo "🌍 Using environment: ${ENV_NAME}"
+
+      - name: Upload schema files to S3
+        run: |
+          echo "📤 Uploading schema files..."
+          SCHEMA_PATH=$(python -c "
+          import yaml
+          with open('${{ matrix.pipeline }}', 'r') as f:
+              config = yaml.safe_load(f)
+              print(config['schema_file_path'].split('/')[-1])
+          ")
+          
+          CONFIG_BUCKET="${{ steps.env-name.outputs.environment_name }}-data-ingestion-config"
+          
+          if [ -f "schemas/$SCHEMA_PATH" ]; then
+            aws s3 cp "schemas/$SCHEMA_PATH" "s3://$CONFIG_BUCKET/schemas/$SCHEMA_PATH" || {
+              echo "⚠️ Failed to upload schema - bucket may not exist yet"
+            }
+          fi
+
+      - name: Deploy pipeline
+        run: |
+          echo "🚀 Deploying pipeline: ${{ matrix.pipeline }}"
+          python deploy_pipeline.py ${{ matrix.pipeline }} --environment ${{ steps.env-name.outputs.environment_name }}
+
+      - name: Add PR comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const pipelineName = '${{ matrix.pipeline }}';
+            const envName = '${{ steps.env-name.outputs.environment_name }}';
+            
+            const comment = `
+            ## 🚀 Pipeline Deployed Successfully
+            
+            **Pipeline:** \`${pipelineName}\`
+            **Environment:** \`${envName}\`
+            **Status:** ✅ Deployed
+            
+            ### Next Steps:
+            1. Upload test data to the configured S3 path
+            2. Monitor processing in AWS Step Functions console
+            3. Verify data appears in processed bucket
+            
+            ### AWS Console Links:
+            - [Step Functions](https://console.aws.amazon.com/states/home?region=${{ env.AWS_REGION }})
+            - [S3 Buckets](https://console.aws.amazon.com/s3/home?region=${{ env.AWS_REGION }})
+            - [CloudWatch Logs](https://console.aws.amazon.com/cloudwatch/home?region=${{ env.AWS_REGION }}#logsV2:log-groups)
+            `;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [detect-changes, validate-pipeline]
+    if: |
+      needs.detect-changes.outputs.changed-pipelines != '[]' &&
+      ((github.ref == 'refs/heads/main' && github.event_name == 'push') ||
+       (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging'))
+    environment:
+      name: staging
+    strategy:
+      matrix:
+        pipeline: ${{ fromJson(needs.detect-changes.outputs.changed-pipelines) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.STAGING_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.STAGING_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install pyyaml boto3
+
+      - name: Upload schema files to S3
+        run: |
+          echo "📤 Uploading schema files..."
+          SCHEMA_PATH=$(python -c "
+          import yaml
+          with open('${{ matrix.pipeline }}', 'r') as f:
+              config = yaml.safe_load(f)
+              print(config['schema_file_path'].split('/')[-1])
+          ")
+          
+          aws s3 cp "schemas/$SCHEMA_PATH" "s3://staging-data-ingestion-config/schemas/$SCHEMA_PATH"
+
+      - name: Deploy pipeline
+        run: |
+          echo "🚀 Deploying pipeline to staging: ${{ matrix.pipeline }}"
+          python deploy_pipeline.py ${{ matrix.pipeline }} --environment staging
+
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [detect-changes, validate-pipeline]
+    if: |
+      github.event_name == 'workflow_dispatch' && 
+      github.event.inputs.environment == 'prod' &&
+      github.event.inputs.action == 'deploy'
+    environment:
+      name: production
+    strategy:
+      matrix:
+        pipeline: ${{ fromJson(needs.detect-changes.outputs.changed-pipelines) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.PROD_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.PROD_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install pyyaml boto3
+
+      - name: Upload schema files to S3
+        run: |
+          echo "📤 Uploading schema files..."
+          SCHEMA_PATH=$(python -c "
+          import yaml
+          with open('${{ matrix.pipeline }}', 'r') as f:
+              config = yaml.safe_load(f)
+              print(config['schema_file_path'].split('/')[-1])
+          ")
+          
+          aws s3 cp "schemas/$SCHEMA_PATH" "s3://prod-data-ingestion-config/schemas/$SCHEMA_PATH"
+
+      - name: Deploy pipeline
+        run: |
+          echo "🚀 Deploying pipeline to production: ${{ matrix.pipeline }}"
+          python deploy_pipeline.py ${{ matrix.pipeline }} --environment prod
+
+      - name: Create release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: pipeline-${{ matrix.pipeline }}-v${{ github.run_number }}
+          release_name: Pipeline ${{ matrix.pipeline }} v${{ github.run_number }}
+          body: |
+            Data ingestion pipeline deployed to production
+            - Pipeline: ${{ matrix.pipeline }}
+            - Environment: prod
+            - Commit: ${{ github.sha }}
+            - Deployed at: $(date)
+          draft: false
+          prerelease: false
+
+  cleanup-pr-environment:
+    name: Cleanup PR Environment
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Cleanup PR environment
+        run: |
+          ENV_NAME="dev-pr-${{ github.event.pull_request.number }}"
+          echo "🧹 Cleaning up environment: $ENV_NAME"
+          
+          # Clean up CloudFormation stack if it exists
+          aws cloudformation delete-stack --stack-name "${ENV_NAME}-data-ingestion-stack" || {
+            echo "⚠️ Stack ${ENV_NAME}-data-ingestion-stack not found or already deleted"
+          }
+          
+          echo "✅ Cleanup initiated for environment: $ENV_NAME"
